@@ -1,0 +1,200 @@
+"""
+Hands-free mouse prototype (MediaPipe FaceMesh legacy API, mediapipe==0.10.14)
+
+Pointing : move your head. The cursor moves by how much your nose moves (like a mouse that
+           you push with your head). Re-centre by moving your head back, the cursor stays put.
+Gestures (hold, then release):
+  Eyes closed 0.45 - 1.5 s  -> LEFT click
+  Eyes closed 1.5 s or more -> DOUBLE click
+  Mouth open  0.4 - 1.5 s   -> RIGHT click
+  Mouth open  1.5 s or more -> PAUSE / RESUME   (use this to stop it moving the mouse!)
+Cursor freezes while your eyes are closed or mouth is open.
+Keys in the small preview window:  p = pause/resume   q or Esc = quit
+
+SAFETY: this controls your real mouse. Start paused if you like (START_PAUSED = True), keep a
+real keyboard within reach the first few times, and tune GAIN_X / GAIN_Y below.
+"""
+import time
+
+import cv2
+import numpy as np
+import pyautogui
+import mediapipe as mp
+
+# ---------------- settings ----------------
+CAMERA_INDEX = 0
+START_PAUSED = True
+
+GAIN_X = 6.0              # higher = cursor travels further per head movement
+GAIN_Y = 9.0
+NOSE_SMOOTHING = 0.5      # 0..1, lower = smoother but laggier
+DEADZONE_PX = 0.6         # ignore tiny movements (jitter)
+SLOW_ZONE_PX = 12.0       # movements smaller than this are slowed for precision
+
+EAR_THRESHOLD = 0.2       # eyes closed below this (tune if you wear glasses)
+MAR_THRESHOLD = 0.35      # mouth open above this
+CLICK_MIN_S = 0.45        # eyes closed this long -> click
+MOUTH_MIN_S = 0.40        # mouth open this long -> right click
+LONG_S = 1.5              # held this long -> double click / pause toggle
+CLICK_COOLDOWN_S = 0.4
+
+pyautogui.FAILSAFE = False
+pyautogui.PAUSE = 0
+SCREEN_W, SCREEN_H = pyautogui.size()
+
+EAR_LEFT = [33, 160, 158, 133, 153, 144]
+EAR_RIGHT = [362, 385, 387, 263, 373, 380]
+NOSE_A, NOSE_B = 1, 168
+MOUTH_TOP, MOUTH_BOTTOM, MOUTH_L, MOUTH_R = 13, 14, 78, 308
+
+
+def pts(lm, idx, w, h):
+    return [np.array([lm[i].x * w, lm[i].y * h]) for i in idx]
+
+
+def eye_aspect_ratio(lm, idx, w, h):
+    p = pts(lm, idx, w, h)
+    vert = np.linalg.norm(p[1] - p[5]) + np.linalg.norm(p[2] - p[4])
+    return vert / (2.0 * np.linalg.norm(p[0] - p[3]) + 1e-9)
+
+
+def mouth_aspect_ratio(lm, w, h):
+    t, b, l, r = pts(lm, [MOUTH_TOP, MOUTH_BOTTOM, MOUTH_L, MOUTH_R], w, h)
+    return np.linalg.norm(t - b) / (np.linalg.norm(l - r) + 1e-9)
+
+
+class HoldTimer:
+    """Tracks how long a condition has been true and reports the duration when it ends."""
+    def __init__(self):
+        self.start = None
+
+    def update(self, active, now):
+        """Returns (held_seconds_if_just_released or None)."""
+        if active:
+            if self.start is None:
+                self.start = now
+            return None
+        if self.start is not None:
+            dur = now - self.start
+            self.start = None
+            return dur
+        return None
+
+
+def main():
+    cap = cv2.VideoCapture(CAMERA_INDEX, cv2.CAP_DSHOW)
+    if not cap.isOpened():
+        print("Could not open webcam. Close other apps using it, or change CAMERA_INDEX.")
+        return
+    print("Camera opened.")
+
+    cx, cy = pyautogui.position()
+    cx, cy = float(cx), float(cy)
+    paused = START_PAUSED
+    smooth_nose = None
+    prev_nose = None
+    eye_timer, mouth_timer = HoldTimer(), HoldTimer()
+    last_action_t = 0.0
+    last_msg = "paused" if paused else "active"
+    bad_frames = 0
+
+    with mp.solutions.face_mesh.FaceMesh(
+            max_num_faces=1, refine_landmarks=True,
+            min_detection_confidence=0.5, min_tracking_confidence=0.5) as face_mesh:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                bad_frames += 1
+                if cv2.waitKey(30) & 0xFF in (27, ord("q")) or bad_frames > 300:
+                    break
+                continue
+            bad_frames = 0
+
+            frame = cv2.flip(frame, 1)   # mirror so moving your head right moves the cursor right
+            h, w = frame.shape[:2]
+            res = face_mesh.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            now = time.time()
+            ear = mar = 0.0
+
+            if res.multi_face_landmarks:
+                lm = res.multi_face_landmarks[0].landmark
+                ear_l = eye_aspect_ratio(lm, EAR_LEFT, w, h)
+                ear_r = eye_aspect_ratio(lm, EAR_RIGHT, w, h)
+                ear = (ear_l + ear_r) / 2.0
+                mar = mouth_aspect_ratio(lm, w, h)
+                eyes_closed = ear_l < EAR_THRESHOLD and ear_r < EAR_THRESHOLD
+                mouth_open = mar > MAR_THRESHOLD
+
+                nose = np.array([(lm[NOSE_A].x + lm[NOSE_B].x) / 2.0,
+                                 (lm[NOSE_A].y + lm[NOSE_B].y) / 2.0])
+                smooth_nose = nose if smooth_nose is None else (
+                    NOSE_SMOOTHING * nose + (1 - NOSE_SMOOTHING) * smooth_nose)
+
+                # ---- cursor movement ----
+                if prev_nose is not None and not paused and not eyes_closed and not mouth_open:
+                    d = smooth_nose - prev_nose
+                    sx, sy = d[0] * SCREEN_W * GAIN_X, d[1] * SCREEN_H * GAIN_Y
+                    for_axis = []
+                    for s in (sx, sy):
+                        a = abs(s)
+                        if a < DEADZONE_PX:
+                            s = 0.0
+                        else:
+                            s *= 0.4 + 0.6 * min(1.0, a / SLOW_ZONE_PX)
+                        for_axis.append(s)
+                    cx = float(np.clip(cx + for_axis[0], 0, SCREEN_W - 1))
+                    cy = float(np.clip(cy + for_axis[1], 0, SCREEN_H - 1))
+                    if for_axis[0] or for_axis[1]:
+                        pyautogui.moveTo(int(cx), int(cy))
+                prev_nose = smooth_nose.copy()
+
+                # ---- gestures ----
+                eye_dur = eye_timer.update(eyes_closed, now)
+                mouth_dur = mouth_timer.update(mouth_open, now)
+                cooled = now - last_action_t > CLICK_COOLDOWN_S
+
+                if mouth_dur is not None and mouth_dur >= LONG_S:
+                    paused = not paused
+                    last_action_t, last_msg = now, "PAUSED" if paused else "ACTIVE"
+                elif not paused and cooled:
+                    if eye_dur is not None and eye_dur >= LONG_S:
+                        pyautogui.doubleClick()
+                        last_action_t, last_msg = now, "double click"
+                    elif eye_dur is not None and eye_dur >= CLICK_MIN_S:
+                        pyautogui.click()
+                        last_action_t, last_msg = now, "left click"
+                    elif mouth_dur is not None and mouth_dur >= MOUTH_MIN_S:
+                        pyautogui.rightClick()
+                        last_action_t, last_msg = now, "right click"
+            else:
+                prev_nose = None
+                smooth_nose = None
+                eye_timer.start = mouth_timer.start = None
+
+            # ---- preview window ----
+            small = cv2.resize(frame, (480, int(480 * h / w)))
+            colour = (0, 0, 255) if paused else (0, 200, 0)
+            cv2.putText(small, "PAUSED" if paused else "ACTIVE", (10, 30),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.9, colour, 2)
+            cv2.putText(small, f"EAR {ear:.2f}  MAR {mar:.2f}", (10, 60),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
+            cv2.putText(small, f"last: {last_msg}", (10, 85),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
+            if not res.multi_face_landmarks:
+                cv2.putText(small, "No face detected", (10, 115),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+            cv2.imshow("Hands-free (p pause, q quit)", small)
+
+            key = cv2.waitKey(1) & 0xFF
+            if key in (27, ord("q")):
+                break
+            if key == ord("p"):
+                paused = not paused
+                last_msg = "PAUSED" if paused else "ACTIVE"
+
+    cap.release()
+    cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()
