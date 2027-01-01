@@ -8,7 +8,12 @@ Gestures (hold, then release):
   Eyes closed 1.5 s or more -> DOUBLE click
   Mouth open  0.4 - 1.5 s   -> RIGHT click
   Mouth open  1.5 s or more -> PAUSE / RESUME   (use this to stop it moving the mouse!)
-Cursor freezes while your eyes are closed or mouth is open.
+Scroll    : tilt your head toward a shoulder and hold (right = down, left = up). The further
+            you tilt, the faster it scrolls. Upright again = stop.
+Zoom      : keep your mouth open (like holding Ctrl) and tilt your head: right = zoom in,
+            left = zoom out. Works in browsers, documents, PDFs. Press z in the preview
+            window to reset zoom to 100%. (If you zoom, no right-click fires on closing.)
+Cursor freezes while your eyes are closed, mouth is open, or you are scrolling.
 Keys in the small preview window:  p = pause/resume   q or Esc = quit
 
 SAFETY: this controls your real mouse. Start paused if you like (START_PAUSED = True), keep a
@@ -38,6 +43,16 @@ MOUTH_MIN_S = 0.40        # mouth open this long -> right click
 LONG_S = 1.5              # held this long -> double click / pause toggle
 CLICK_COOLDOWN_S = 0.4
 
+SCROLL_DEADZONE_DEG = 8.0   # head tilt smaller than this does nothing
+SCROLL_GAIN = 5            # scroll notches per second for each degree beyond the deadzone
+SCROLL_MAX_RATE = 200.0       # cap, in notches per second
+SCROLL_INVERT = False        # set True if tilting right scrolls the wrong way for you
+
+ZOOM_DEADZONE_DEG = 10.0     # tilt (with mouth open) smaller than this does nothing
+ZOOM_GAIN = 0.4              # zoom steps per second for each degree beyond the deadzone
+ZOOM_MAX_RATE = 4.0          # cap, in zoom steps per second (each step is about 10% in browsers)
+ZOOM_INVERT = False          # set True if tilting right zooms the wrong way for you
+
 pyautogui.FAILSAFE = False
 pyautogui.PAUSE = 0
 SCREEN_W, SCREEN_H = pyautogui.size()
@@ -46,6 +61,7 @@ EAR_LEFT = [33, 160, 158, 133, 153, 144]
 EAR_RIGHT = [362, 385, 387, 263, 373, 380]
 NOSE_A, NOSE_B = 1, 168
 MOUTH_TOP, MOUTH_BOTTOM, MOUTH_L, MOUTH_R = 13, 14, 78, 308
+CHEEK_L, CHEEK_R = 234, 454
 
 
 def pts(lm, idx, w, h):
@@ -82,7 +98,12 @@ class HoldTimer:
 
 
 def main():
-    cap = cv2.VideoCapture(CAMERA_INDEX, cv2.CAP_DSHOW)
+    import sys
+    if sys.platform == "win32":
+        cap = cv2.VideoCapture(CAMERA_INDEX, cv2.CAP_DSHOW)
+    else:
+        cap = cv2.VideoCapture(CAMERA_INDEX)
+
     if not cap.isOpened():
         print("Could not open webcam. Close other apps using it, or change CAMERA_INDEX.")
         return
@@ -97,6 +118,10 @@ def main():
     last_action_t = 0.0
     last_msg = "paused" if paused else "active"
     bad_frames = 0
+    scroll_acc = 0.0
+    zoom_acc = 0.0
+    mouth_zoomed = False
+    last_t = time.time()
 
     with mp.solutions.face_mesh.FaceMesh(
             max_num_faces=1, refine_landmarks=True,
@@ -114,7 +139,11 @@ def main():
             h, w = frame.shape[:2]
             res = face_mesh.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
             now = time.time()
-            ear = mar = 0.0
+            dt = min(now - last_t, 0.1)
+            last_t = now
+            ear = mar = roll_deg = 0.0
+            scrolling = False
+            zooming = False
 
             if res.multi_face_landmarks:
                 lm = res.multi_face_landmarks[0].landmark
@@ -125,13 +154,21 @@ def main():
                 eyes_closed = ear_l < EAR_THRESHOLD and ear_r < EAR_THRESHOLD
                 mouth_open = mar > MAR_THRESHOLD
 
+                cl, cr = pts(lm, [CHEEK_L, CHEEK_R], w, h)
+                roll_deg = float(np.degrees(np.arctan2(cr[1] - cl[1], cr[0] - cl[0])))
+                scrolling = (not paused and not eyes_closed and not mouth_open
+                             and abs(roll_deg) > SCROLL_DEADZONE_DEG)
+                zooming = (not paused and not eyes_closed and mouth_open
+                           and abs(roll_deg) > ZOOM_DEADZONE_DEG)
+
                 nose = np.array([(lm[NOSE_A].x + lm[NOSE_B].x) / 2.0,
                                  (lm[NOSE_A].y + lm[NOSE_B].y) / 2.0])
                 smooth_nose = nose if smooth_nose is None else (
                     NOSE_SMOOTHING * nose + (1 - NOSE_SMOOTHING) * smooth_nose)
 
                 # ---- cursor movement ----
-                if prev_nose is not None and not paused and not eyes_closed and not mouth_open:
+                if (prev_nose is not None and not paused and not eyes_closed
+                        and not mouth_open and not scrolling):
                     d = smooth_nose - prev_nose
                     sx, sy = d[0] * SCREEN_W * GAIN_X, d[1] * SCREEN_H * GAIN_Y
                     for_axis = []
@@ -151,6 +188,9 @@ def main():
                 # ---- gestures ----
                 eye_dur = eye_timer.update(eyes_closed, now)
                 mouth_dur = mouth_timer.update(mouth_open, now)
+                if mouth_dur is not None and mouth_zoomed:
+                    # the open mouth was acting as a "Ctrl" key for zooming, not a click
+                    mouth_dur, mouth_zoomed = None, False
                 cooled = now - last_action_t > CLICK_COOLDOWN_S
 
                 if mouth_dur is not None and mouth_dur >= LONG_S:
@@ -166,9 +206,47 @@ def main():
                     elif mouth_dur is not None and mouth_dur >= MOUTH_MIN_S:
                         pyautogui.rightClick()
                         last_action_t, last_msg = now, "right click"
+
+                # ---- scrolling (hold a head tilt) ----
+                if scrolling:
+                    excess = abs(roll_deg) - SCROLL_DEADZONE_DEG
+                    rate = min(SCROLL_GAIN * excess, SCROLL_MAX_RATE)
+                    direction = -1 if roll_deg > 0 else 1      # tilt right -> scroll down
+                    if SCROLL_INVERT:
+                        direction = -direction
+                    scroll_acc += direction * rate * dt
+                    notches = int(scroll_acc)
+                    if notches:
+                        pyautogui.scroll(notches)
+                        scroll_acc -= notches
+                else:
+                    scroll_acc = 0.0
+
+                # ---- zoom (mouth open + head tilt = Ctrl + mouse wheel) ----
+                if zooming:
+                    excess = abs(roll_deg) - ZOOM_DEADZONE_DEG
+                    rate = min(ZOOM_GAIN * excess, ZOOM_MAX_RATE)
+                    direction = 1 if roll_deg > 0 else -1      # tilt right -> zoom in
+                    if ZOOM_INVERT:
+                        direction = -direction
+                    zoom_acc += direction * rate * dt
+                    notches = int(zoom_acc)
+                    if notches:
+                        pyautogui.keyDown("ctrl")
+                        try:
+                            pyautogui.scroll(notches)
+                        finally:
+                            pyautogui.keyUp("ctrl")
+                        zoom_acc -= notches
+                        mouth_zoomed = True
+                else:
+                    zoom_acc = 0.0
             else:
                 prev_nose = None
                 smooth_nose = None
+                scroll_acc = 0.0
+                zoom_acc = 0.0
+                mouth_zoomed = False
                 eye_timer.start = mouth_timer.start = None
 
             # ---- preview window ----
@@ -180,8 +258,10 @@ def main():
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
             cv2.putText(small, f"last: {last_msg}", (10, 85),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
+            cv2.putText(small, f"tilt {roll_deg:+.0f} deg" + ("  SCROLLING" if scrolling else "") + ("  ZOOMING" if zooming else ""),
+                        (10, 110), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
             if not res.multi_face_landmarks:
-                cv2.putText(small, "No face detected", (10, 115),
+                cv2.putText(small, "No face detected", (10, 140),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
             cv2.imshow("Hands-free (p pause, q quit)", small)
 
@@ -191,6 +271,9 @@ def main():
             if key == ord("p"):
                 paused = not paused
                 last_msg = "PAUSED" if paused else "ACTIVE"
+            if key == ord("z"):
+                pyautogui.hotkey("ctrl", "0")      # reset app zoom to 100%
+                last_msg = "zoom reset"
 
     cap.release()
     cv2.destroyAllWindows()
